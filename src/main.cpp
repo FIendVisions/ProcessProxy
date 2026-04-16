@@ -9,6 +9,17 @@
 #include <string>
 #include <thread>
 
+#define DBG(msg) OutputDebugStringA("[ProcessProxy] " msg "\n")
+
+static void dbg_fmt(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    OutputDebugStringA(buf);
+}
+
 static GlobalState g_state;
 
 // ---------------------------------------------------------------------------
@@ -35,154 +46,117 @@ static DWORD find_pid_by_name(const std::string& name) {
 }
 
 // ---------------------------------------------------------------------------
-// Ctrl+C handler
+// Exported DLL entry: run()
 // ---------------------------------------------------------------------------
-static BOOL WINAPI ctrl_handler(DWORD type) {
-    if (type == CTRL_C_EVENT || type == CTRL_CLOSE_EVENT) {
-        printf("\n[*] Shutting down...\n");
-        g_state.running.store(false);
-        interceptor_stop();
-        relay_stop();
-        return TRUE;
-    }
-    return FALSE;
-}
+extern "C" __declspec(dllexport) int run() {
+    DBG(">>> run() entered");
 
-// ---------------------------------------------------------------------------
-// Usage
-// ---------------------------------------------------------------------------
-static void print_usage(const char* prog) {
-    printf("ProcessProxy - Per-process SOCKS5 transparent proxy (WinDivert)\n\n");
-    printf("Usage:\n");
-    printf("  %s --pid <PID> --proxy <host:port> [options]\n", prog);
-    printf("  %s --name <process.exe> --proxy <host:port> [options]\n\n", prog);
-    printf("Options:\n");
-    printf("  --pid <PID>            Target process ID\n");
-    printf("  --name <name.exe>      Target process name (finds first match)\n");
-    printf("  --proxy <host:port>    SOCKS5 proxy address\n");
-    printf("  --user <username>      SOCKS5 proxy username (optional)\n");
-    printf("  --pass <password>      SOCKS5 proxy password (optional)\n");
-    printf("  --relay-port <port>    Local relay port (default: %u)\n", LOCAL_RELAY_PORT);
-    printf("  --driver-dir <path>    Directory containing WinDivert64.sys\n");
-    printf("                         (default: same directory as this exe)\n");
-    printf("  --help                 Show this help\n\n");
-    printf("Example:\n");
-    printf("  %s --name chrome.exe --proxy 127.0.0.1:1080\n", prog);
-    printf("  %s --pid 12345 --proxy socks.example.com:1080 --user admin --pass secret\n", prog);
-}
+    DBG("  [1] creating std::string for proc_name");
+    std::string proc_name  = "Telegram.exe";
+    DBG("  [2] creating std::string for proxy_str");
+    std::string proxy_str  = "192.168.50.127:10808";
 
-// ---------------------------------------------------------------------------
-// main
-// ---------------------------------------------------------------------------
-int main(int argc, char* argv[]) {
-    std::string proc_name;
-    DWORD       target_pid = 0;
-    std::string proxy_str;
-    std::string driver_dir;
-
-    // Parse arguments
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        auto next = [&]() -> const char* {
-            if (i + 1 < argc) return argv[++i];
-            fprintf(stderr, "[!] Missing value for %s\n", arg.c_str());
-            exit(1);
-            return nullptr;
-        };
-
-        if (arg == "--pid")         target_pid = std::stoul(next());
-        else if (arg == "--name")   proc_name = next();
-        else if (arg == "--proxy")  proxy_str = next();
-        else if (arg == "--user")   g_state.proxy_user = next();
-        else if (arg == "--pass")   g_state.proxy_pass = next();
-        else if (arg == "--relay-port") g_state.relay_port = static_cast<uint16_t>(std::stoi(next()));
-        else if (arg == "--driver-dir") driver_dir = next();
-        else if (arg == "--help" || arg == "-h") { print_usage(argv[0]); return 0; }
-        else { fprintf(stderr, "[!] Unknown option: %s\n", arg.c_str()); print_usage(argv[0]); return 1; }
-    }
-
-    // Validate
-    if (proxy_str.empty()) {
-        fprintf(stderr, "[!] --proxy is required\n\n");
-        print_usage(argv[0]);
-        return 1;
-    }
-    if (target_pid == 0 && proc_name.empty()) {
-        fprintf(stderr, "[!] Either --pid or --name is required\n\n");
-        print_usage(argv[0]);
-        return 1;
-    }
-
-    // Parse proxy address
+    DBG("  [3] parse_host_port");
     if (!parse_host_port(proxy_str, g_state.proxy_host, g_state.proxy_port)) {
-        fprintf(stderr, "[!] Invalid proxy address: %s\n", proxy_str.c_str());
+        DBG("  [!] parse_host_port failed");
+        return 1;
+    }
+    dbg_fmt("[ProcessProxy]   [3] proxy=%s:%u\n", g_state.proxy_host.c_str(), g_state.proxy_port);
+
+    DBG("  [4] windivert_init");
+    if (!windivert_init()) {
+        DBG("  [!] windivert_init failed");
         return 1;
     }
 
-    // Initialize WinDivert (static) and verify .sys exists
-    if (!windivert_init(driver_dir)) {
-        return 1;
-    }
-
-    // Initialize Winsock
+    DBG("  [5] WSAStartup");
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        fprintf(stderr, "[!] WSAStartup failed\n");
+        DBG("  [!] WSAStartup failed");
         return 1;
     }
 
-    // Resolve PID from name
+    DBG("  [6] find_pid_by_name");
+    DWORD target_pid = find_pid_by_name(proc_name);
     if (target_pid == 0) {
-        target_pid = find_pid_by_name(proc_name);
-        if (target_pid == 0) {
-            fprintf(stderr, "[!] Process not found: %s\n", proc_name.c_str());
-            WSACleanup();
-            return 1;
-        }
+        DBG("  [!] process not found");
+        WSACleanup();
+        return 1;
     }
+    dbg_fmt("[ProcessProxy]   [6] target PID=%lu\n", target_pid);
 
     g_state.target_pid = target_pid;
     g_state.self_pid   = GetCurrentProcessId();
     g_state.running.store(true);
 
-    // Verify target process exists
+    DBG("  [7] OpenProcess verify");
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target_pid);
     if (!hProc) {
-        fprintf(stderr, "[!] Cannot access process PID %lu (error %lu)\n",
-            target_pid, GetLastError());
+        dbg_fmt("[ProcessProxy]   [!] OpenProcess failed, err=%lu\n", GetLastError());
         WSACleanup();
         return 1;
     }
     CloseHandle(hProc);
 
-    std::string target_name = get_process_name(target_pid);
-    printf("[*] ProcessProxy v1.0\n");
-    printf("[*] Target:  %s (PID %lu)\n", target_name.c_str(), target_pid);
-    printf("[*] Proxy:   SOCKS5://%s:%u\n", g_state.proxy_host.c_str(), g_state.proxy_port);
-    if (!g_state.proxy_user.empty())
-        printf("[*] Auth:    %s:***\n", g_state.proxy_user.c_str());
-    printf("[*] Relay:   0.0.0.0:%u\n", g_state.relay_port);
-    printf("[*] Press Ctrl+C to stop\n\n");
-
-    SetConsoleCtrlHandler(ctrl_handler, TRUE);
-
-    // Start relay server in a separate thread
+    DBG("  [8] starting relay thread");
     std::thread relay_thread([&]() {
+        DBG("  [relay] thread started");
         relay_start(g_state);
+        DBG("  [relay] thread exiting");
     });
 
     Sleep(100);
 
-    // Start interceptor (blocks until stopped)
+    DBG("  [9] starting interceptor (blocking)");
     interceptor_start(g_state);
 
-    // Cleanup
+    DBG("  [10] cleanup");
     g_state.running.store(false);
     relay_stop();
     if (relay_thread.joinable()) relay_thread.join();
 
     WinDivertCleanup();
     WSACleanup();
-    printf("[*] Stopped.\n");
+    DBG("<<< run() finished");
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Exported: stop()
+// ---------------------------------------------------------------------------
+extern "C" __declspec(dllexport) void stop() {
+    DBG(">>> stop() called");
+    g_state.running.store(false);
+    interceptor_stop();
+    relay_stop();
+}
+
+// ---------------------------------------------------------------------------
+// DllMain
+// ---------------------------------------------------------------------------
+static DWORD WINAPI run_thread(LPVOID) {
+    DBG(">>> run_thread started");
+    run();
+    DBG("<<< run_thread finished");
+    return 0;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DBG(">>> DllMain DLL_PROCESS_ATTACH");
+        g_dll_module = hModule;
+        DisableThreadLibraryCalls(hModule);
+        HANDLE h = CreateThread(NULL, 0, run_thread, NULL, 0, NULL);
+        if (h) {
+            DBG("  CreateThread OK, waiting for run_thread...");
+            WaitForSingleObject(h, INFINITE);
+            CloseHandle(h);
+        } else {
+            DBG("  [!] CreateThread FAILED, calling run() directly");
+            run();
+        }
+        DBG("<<< DllMain DLL_PROCESS_ATTACH done");
+    }
+    return TRUE;
 }

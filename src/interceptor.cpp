@@ -182,6 +182,7 @@ static void cleanup_loop() {
 // Public API
 // ---------------------------------------------------------------------------
 void interceptor_start(GlobalState& g) {
+    OutputDebugStringA("[ProcessProxy]   interceptor_start: enter\n");
     g_state_ptr = &g;
 
     char filter[512];
@@ -189,26 +190,30 @@ void interceptor_start(GlobalState& g) {
         "tcp and (outbound or loopback or tcp.DstPort == %u or tcp.SrcPort == %u)",
         g.relay_port, g.relay_port);
 
+    OutputDebugStringA("[ProcessProxy]   interceptor_start: WinDivertOpen\n");
     wd_handle = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 123, 0);
     if (wd_handle == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "[!] WinDivertOpen failed (error %lu). Run as Administrator.\n",
-            GetLastError());
+        char dbg[256];
+        snprintf(dbg, sizeof(dbg), "[ProcessProxy]   [!] WinDivertOpen failed err=%lu\n", GetLastError());
+        OutputDebugStringA(dbg);
         return;
     }
+    OutputDebugStringA("[ProcessProxy]   interceptor_start: WinDivertOpen OK\n");
 
     WinDivertSetParam(wd_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
     WinDivertSetParam(wd_handle, WINDIVERT_PARAM_QUEUE_TIME, 8);
 
-    printf("[*] WinDivert filter active: %s\n", filter);
-
+    OutputDebugStringA("[ProcessProxy]   interceptor_start: spawning packet threads\n");
     std::vector<std::thread> threads;
     for (int i = 0; i < NUM_THREADS; ++i)
         threads.emplace_back(packet_loop);
 
     std::thread cleaner(cleanup_loop);
+    OutputDebugStringA("[ProcessProxy]   interceptor_start: all threads running, waiting\n");
 
     for (auto& t : threads) t.join();
     cleaner.join();
+    OutputDebugStringA("[ProcessProxy]   interceptor_start: all threads joined\n");
 }
 
 void interceptor_stop() {

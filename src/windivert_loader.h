@@ -1,9 +1,4 @@
 #pragma once
-//
-// WinDivert static embedding support.
-// The DLL code is compiled directly into the exe.
-// Only WinDivert64.sys needs to be placed next to the exe.
-//
 
 #include <windows.h>
 #include "windivert.h"
@@ -11,38 +6,63 @@
 #include <cstdio>
 #include <string>
 
-// Get the directory where the current exe resides
-inline std::string get_exe_dir() {
+inline HMODULE g_dll_module = nullptr;
+
+// Get a usable directory for finding WinDivert64.sys.
+// Try DLL module path first; if that fails (shellcode), fall back to exe path.
+inline std::string get_module_dir() {
     char path[MAX_PATH]{};
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    std::string s(path);
-    auto pos = s.find_last_of("\\/");
-    return (pos != std::string::npos) ? s.substr(0, pos) : ".";
+
+    // Try DLL module handle first
+    if (g_dll_module != nullptr) {
+        DWORD len = GetModuleFileNameA(g_dll_module, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            std::string s(path);
+            auto pos = s.find_last_of("\\/");
+            if (pos != std::string::npos && pos > 0)
+                return s.substr(0, pos);
+        }
+    }
+
+    // Fallback: exe directory
+    DWORD len = GetModuleFileNameA(nullptr, path, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::string s(path);
+        auto pos = s.find_last_of("\\/");
+        if (pos != std::string::npos)
+            return s.substr(0, pos);
+    }
+
+    return ".";
 }
 
-// Initialize WinDivert and verify .sys driver file exists.
-// Returns true on success.
-inline bool windivert_init(const std::string& driver_dir = {}) {
-    std::string base = driver_dir.empty() ? get_exe_dir() : driver_dir;
+inline bool windivert_init() {
+    OutputDebugStringA("[ProcessProxy]     windivert_init: get_module_dir\n");
+    std::string base = get_module_dir();
 
-    // Remove trailing slash
-    while (!base.empty() && (base.back() == '\\' || base.back() == '/'))
-        base.pop_back();
+    char dbg[512];
+    snprintf(dbg, sizeof(dbg), "[ProcessProxy]     windivert_init: dir=%s\n", base.c_str());
+    OutputDebugStringA(dbg);
 
     std::string sys_path = base + "\\WinDivert64.sys";
 
+    OutputDebugStringA("[ProcessProxy]     windivert_init: checking .sys exists\n");
     if (GetFileAttributesA(sys_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        fprintf(stderr, "[!] Missing: %s\n", sys_path.c_str());
-        fprintf(stderr, "[!] Place WinDivert64.sys next to the exe.\n");
+        snprintf(dbg, sizeof(dbg), "[ProcessProxy]     [!] Missing: %s\n", sys_path.c_str());
+        OutputDebugStringA(dbg);
         return false;
     }
 
-    // Initialize WinDivert TLS (replaces DllEntry)
+    // Use NULL (exe path) for driver lookup — shellcode has no valid HMODULE
+    OutputDebugStringA("[ProcessProxy]     windivert_init: WinDivertSetModule(NULL) for exe-relative .sys\n");
+    WinDivertSetModule(nullptr);
+
+    OutputDebugStringA("[ProcessProxy]     windivert_init: WinDivertInit (TLS)\n");
     if (!WinDivertInit()) {
-        fprintf(stderr, "[!] WinDivertInit failed (TLS allocation error)\n");
+        OutputDebugStringA("[ProcessProxy]     [!] WinDivertInit TLS failed\n");
         return false;
     }
 
-    printf("[*] WinDivert initialized (static), driver: %s\n", sys_path.c_str());
+    OutputDebugStringA("[ProcessProxy]     windivert_init: OK\n");
     return true;
 }

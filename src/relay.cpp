@@ -235,13 +235,15 @@ static void handle_connection(SOCKET client_sock) {
 // Public API
 // ---------------------------------------------------------------------------
 void relay_start(GlobalState& g) {
+    OutputDebugStringA("[ProcessProxy]   relay_start: enter\n");
     g_ptr = &g;
 
     listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listen_sock == INVALID_SOCKET) {
-        fprintf(stderr, "[!] Failed to create relay socket\n");
+        OutputDebugStringA("[ProcessProxy]   [!] relay socket create failed\n");
         return;
     }
+    OutputDebugStringA("[ProcessProxy]   relay_start: socket created\n");
 
     int reuse = 1;
     setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, (char*)&reuse, sizeof(reuse));

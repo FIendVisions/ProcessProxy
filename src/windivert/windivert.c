@@ -118,9 +118,19 @@ static DWORD windivert_tls_idx = TLS_OUT_OF_INDEXES;
 
 /*
  * Current module handle.
- * NULL = use exe path for driver file lookup (which is what we want).
+ * NULL = use exe path for driver file lookup.
+ * Set via WinDivertSetModule() to use DLL path instead.
  */
 static HMODULE module = NULL;
+
+/*
+ * Set the module handle for driver file lookup.
+ * Call before WinDivertOpen() if .sys is next to a DLL, not the exe.
+ */
+void WinDivertSetModule(HMODULE hModule)
+{
+    module = hModule;
+}
 
 /*
  * Initialization function - replaces DllEntry.
@@ -184,13 +194,20 @@ static BOOLEAN WinDivertGetDriverFileName(LPWSTR sys_str)
 {
     size_t dir_len, sys_len;
     BOOLEAN is_32bit;
+    char dbg[512];
+
+    OutputDebugStringA("[WinDivert] GetDriverFileName: enter\n");
 
     is_32bit = WinDivertUse32Bit();
+    snprintf(dbg, sizeof(dbg), "[WinDivert] GetDriverFileName: is_32bit=%d, module=%p\n",
+        (int)is_32bit, (void*)module);
+    OutputDebugStringA(dbg);
 
     if (is_32bit)
     {
         if (!WinDivertStrLen(WINDIVERT_DRIVER32_SYS, MAX_PATH, &sys_len))
         {
+            OutputDebugStringA("[WinDivert] GetDriverFileName: FAIL bad 32-bit sys name\n");
             SetLastError(ERROR_BAD_PATHNAME);
             return FALSE;
         }
@@ -199,30 +216,52 @@ static BOOLEAN WinDivertGetDriverFileName(LPWSTR sys_str)
     {
         if (!WinDivertStrLen(WINDIVERT_DRIVER64_SYS, MAX_PATH, &sys_len))
         {
+            OutputDebugStringA("[WinDivert] GetDriverFileName: FAIL bad 64-bit sys name\n");
             SetLastError(ERROR_BAD_PATHNAME);
             return FALSE;
         }
     }
 
     dir_len = (size_t)GetModuleFileName(module, sys_str, MAX_PATH);
+    snprintf(dbg, sizeof(dbg), "[WinDivert] GetDriverFileName: GetModuleFileName returned len=%zu\n", dir_len);
+    OutputDebugStringA(dbg);
     if (dir_len == 0)
     {
+        snprintf(dbg, sizeof(dbg), "[WinDivert] GetDriverFileName: FAIL GetModuleFileName err=%lu\n", GetLastError());
+        OutputDebugStringA(dbg);
         return FALSE;
     }
+
+    /* Log the wide path as ASCII for debug */
+    {
+        char narrow[MAX_PATH];
+        WideCharToMultiByte(CP_ACP, 0, sys_str, -1, narrow, MAX_PATH, NULL, NULL);
+        snprintf(dbg, sizeof(dbg), "[WinDivert] GetDriverFileName: module_path=%s\n", narrow);
+        OutputDebugStringA(dbg);
+    }
+
     for (; dir_len > 0 && sys_str[dir_len] != L'\\'; dir_len--)
         ;
     if (sys_str[dir_len] != L'\\' || dir_len + sys_len + 1 >= MAX_PATH)
     {
+        OutputDebugStringA("[WinDivert] GetDriverFileName: FAIL bad path after trim\n");
         SetLastError(ERROR_BAD_PATHNAME);
         return FALSE;
     }
     if (!WinDivertStrCpy(sys_str + dir_len, MAX_PATH-dir_len-1,
             (is_32bit? WINDIVERT_DRIVER32_SYS: WINDIVERT_DRIVER64_SYS)))
     {
+        OutputDebugStringA("[WinDivert] GetDriverFileName: FAIL StrCpy\n");
         SetLastError(ERROR_BAD_PATHNAME);
         return FALSE;
     }
 
+    {
+        char narrow[MAX_PATH];
+        WideCharToMultiByte(CP_ACP, 0, sys_str, -1, narrow, MAX_PATH, NULL, NULL);
+        snprintf(dbg, sizeof(dbg), "[WinDivert] GetDriverFileName: result=%s\n", narrow);
+        OutputDebugStringA(dbg);
+    }
     return TRUE;
 }
 
@@ -263,10 +302,15 @@ static BOOLEAN WinDivertDriverInstall(VOID)
     wchar_t windivert_sys[MAX_PATH+1];
     HANDLE mutex = NULL;
     BOOL success = TRUE;
+    char dbg[512];
+
+    OutputDebugStringA("[WinDivert] DriverInstall: enter\n");
 
     mutex = CreateMutex(NULL, FALSE, L"WinDivertDriverInstallMutex");
     if (mutex == NULL)
     {
+        snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: CreateMutex failed err=%lu\n", GetLastError());
+        OutputDebugStringA(dbg);
         return FALSE;
     }
     switch (WaitForSingleObject(mutex, INFINITE))
@@ -274,56 +318,87 @@ static BOOLEAN WinDivertDriverInstall(VOID)
         case WAIT_OBJECT_0: case WAIT_ABANDONED:
             break;
         default:
+            OutputDebugStringA("[WinDivert] DriverInstall: WaitForSingleObject failed\n");
             return FALSE;
     }
 
+    OutputDebugStringA("[WinDivert] DriverInstall: OpenSCManager\n");
     manager = OpenSCManager(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     if (manager == NULL)
     {
+        snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: OpenSCManager FAILED err=%lu\n", GetLastError());
+        OutputDebugStringA(dbg);
         goto WinDivertDriverInstallExit;
     }
 
+    OutputDebugStringA("[WinDivert] DriverInstall: GetDriverFileName\n");
+    if (!WinDivertGetDriverFileName(windivert_sys))
+    {
+        snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: GetDriverFileName FAILED err=%lu\n", GetLastError());
+        OutputDebugStringA(dbg);
+        goto WinDivertDriverInstallExit;
+    }
+
+    OutputDebugStringA("[WinDivert] DriverInstall: OpenService (existing?)\n");
     service = OpenService(manager, WINDIVERT_DEVICE_NAME, SERVICE_ALL_ACCESS);
     if (service != NULL)
     {
+        /* Service exists — update binary path and start type */
+        OutputDebugStringA("[WinDivert] DriverInstall: service exists, reconfiguring\n");
+        if (!ChangeServiceConfigW(service,
+                SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                windivert_sys, NULL, NULL, NULL, NULL, NULL, NULL))
+        {
+            snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: ChangeServiceConfig err=%lu\n", GetLastError());
+            OutputDebugStringA(dbg);
+        }
         goto WinDivertDriverInstallExit;
     }
 
-    if (!WinDivertGetDriverFileName(windivert_sys))
-    {
-        goto WinDivertDriverInstallExit;
-    }
-
+    OutputDebugStringA("[WinDivert] DriverInstall: CreateService\n");
     service = CreateService(manager, WINDIVERT_DEVICE_NAME,
         WINDIVERT_DEVICE_NAME, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
         SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, windivert_sys, NULL, NULL,
         NULL, NULL, NULL);
     if (service == NULL)
     {
+        snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: CreateService FAILED err=%lu\n", GetLastError());
+        OutputDebugStringA(dbg);
         if (GetLastError() == ERROR_SERVICE_EXISTS)
         {
             service = OpenService(manager, WINDIVERT_DEVICE_NAME,
                 SERVICE_ALL_ACCESS);
         }
-        goto WinDivertDriverInstallExit;
+        if (service == NULL)
+            goto WinDivertDriverInstallExit;
     }
-
-    WinDivertRegisterEventSource(windivert_sys);
+    else
+    {
+        WinDivertRegisterEventSource(windivert_sys);
+    }
 
 WinDivertDriverInstallExit:
 
     success = (service != NULL);
     if (service != NULL)
     {
+        OutputDebugStringA("[WinDivert] DriverInstall: StartService\n");
         success = StartService(service, 0, NULL);
         if (!success)
         {
+            snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: StartService FAILED err=%lu\n", GetLastError());
+            OutputDebugStringA(dbg);
             success = (GetLastError() == ERROR_SERVICE_ALREADY_RUNNING);
         }
         else
         {
-            (VOID)DeleteService(service);
+            OutputDebugStringA("[WinDivert] DriverInstall: StartService OK\n");
         }
+    }
+    else
+    {
+        snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: no service handle, err=%lu\n", GetLastError());
+        OutputDebugStringA(dbg);
     }
 
     err = GetLastError();
@@ -339,6 +414,8 @@ WinDivertDriverInstallExit:
     CloseHandle(mutex);
     SetLastError(err);
 
+    snprintf(dbg, sizeof(dbg), "[WinDivert] DriverInstall: returning success=%d, err=%lu\n", (int)success, err);
+    OutputDebugStringA(dbg);
     return success;
 }
 
@@ -476,12 +553,18 @@ HANDLE WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priority,
     }
     filter_flags = WinDivertAnalyzeFilter(layer, object, obj_len);
 
+    OutputDebugStringA("[WinDivert] Open: CreateFile device\n");
     handle = CreateFile(L"\\\\.\\" WINDIVERT_DEVICE_NAME,
         GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, INVALID_HANDLE_VALUE);
     if (handle == INVALID_HANDLE_VALUE)
     {
         err = GetLastError();
+        {
+            char dbg[256];
+            snprintf(dbg, sizeof(dbg), "[WinDivert] Open: device not found, err=%lu, installing driver\n", err);
+            OutputDebugStringA(dbg);
+        }
         if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)
         {
             HeapDestroy(pool);
