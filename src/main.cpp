@@ -63,7 +63,7 @@ static void print_usage(const char* prog) {
     printf("  --user <username>      SOCKS5 proxy username (optional)\n");
     printf("  --pass <password>      SOCKS5 proxy password (optional)\n");
     printf("  --relay-port <port>    Local relay port (default: %u)\n", LOCAL_RELAY_PORT);
-    printf("  --driver-dir <path>    Override directory for WinDivert extraction\n");
+    printf("  --driver-dir <path>    Directory containing WinDivert64.sys\n");
     printf("                         (default: same directory as this exe)\n");
     printf("  --help                 Show this help\n\n");
     printf("Example:\n");
@@ -119,8 +119,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Extract embedded WinDivert DLL+SYS and load
-    if (!g_wd.load(driver_dir)) {
+    // Initialize WinDivert (static) and verify .sys exists
+    if (!windivert_init(driver_dir)) {
         return 1;
     }
 
@@ -181,7 +181,7 @@ int main(int argc, char* argv[]) {
     relay_stop();
     if (relay_thread.joinable()) relay_thread.join();
 
-    g_wd.unload();
+    WinDivertCleanup();
     WSACleanup();
     printf("[*] Stopped.\n");
     return 0;

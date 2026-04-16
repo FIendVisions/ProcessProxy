@@ -1,5 +1,5 @@
 #include "interceptor.h"
-#include "windivert_loader.h"
+#include "windivert.h"
 
 #include <thread>
 #include <vector>
@@ -33,7 +33,7 @@ static void packet_loop() {
     WINDIVERT_ADDRESS addr;
 
     while (g.running.load()) {
-        if (!g_wd.Recv(wd_handle, packet, sizeof(packet), &pkt_len, &addr)) {
+        if (!WinDivertRecv(wd_handle, packet, sizeof(packet), &pkt_len, &addr)) {
             if (GetLastError() == ERROR_INVALID_HANDLE) break;
             continue;
         }
@@ -42,19 +42,19 @@ static void packet_loop() {
         PWINDIVERT_IPV6HDR  ip6_hdr = nullptr;
         PWINDIVERT_TCPHDR   tcp_hdr = nullptr;
 
-        g_wd.ParsePacket(packet, pkt_len,
+        WinDivertHelperParsePacket(packet, pkt_len,
             &ip_hdr, &ip6_hdr, nullptr,
             nullptr, nullptr, &tcp_hdr, nullptr,
             nullptr, nullptr, nullptr, nullptr);
 
         // Pass through: IPv6 or non-IPv4
         if (!ip_hdr) {
-            g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+            WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
             continue;
         }
         // Pass through: non-TCP
         if (!tcp_hdr) {
-            g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+            WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
             continue;
         }
 
@@ -84,8 +84,8 @@ static void packet_loop() {
                 if (tcp_hdr->Fin || tcp_hdr->Rst)
                     g.nat.remove(dst_port);
 
-                g_wd.CalcChecksums(packet, pkt_len, &addr, 0);
-                g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+                WinDivertHelperCalcChecksums(packet, pkt_len, &addr, 0);
+                WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
                 continue;
             }
 
@@ -105,8 +105,8 @@ static void packet_loop() {
                     addr.Outbound     = FALSE;
                 }
 
-                g_wd.CalcChecksums(packet, pkt_len, &addr, 0);
-                g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+                WinDivertHelperCalcChecksums(packet, pkt_len, &addr, 0);
+                WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
                 continue;
             }
 
@@ -118,14 +118,14 @@ static void packet_loop() {
                 DWORD pid = lookup_pid(src_ip, src_port);
 
                 if (pid == g.self_pid || pid == 0 || pid != g.target_pid) {
-                    g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+                    WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
                     continue;
                 }
 
                 // Skip localhost destinations
                 uint8_t dst_oct = (dst_ip >> 0) & 0xFF;
                 if (dst_oct == 127) {
-                    g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+                    WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
                     continue;
                 }
 
@@ -150,18 +150,18 @@ static void packet_loop() {
                     addr.Outbound     = FALSE;
                 }
 
-                g_wd.CalcChecksums(packet, pkt_len, &addr, 0);
-                g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+                WinDivertHelperCalcChecksums(packet, pkt_len, &addr, 0);
+                WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
                 continue;
             }
         }
         // === Inbound packets ===
         else {
             if (dst_port != g.relay_port) {
-                g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+                WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
                 continue;
             }
-            g_wd.Send(wd_handle, packet, pkt_len, nullptr, &addr);
+            WinDivertSend(wd_handle, packet, pkt_len, nullptr, &addr);
         }
     }
 }
@@ -189,15 +189,15 @@ void interceptor_start(GlobalState& g) {
         "tcp and (outbound or loopback or tcp.DstPort == %u or tcp.SrcPort == %u)",
         g.relay_port, g.relay_port);
 
-    wd_handle = g_wd.Open(filter, WINDIVERT_LAYER_NETWORK, 123, 0);
+    wd_handle = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 123, 0);
     if (wd_handle == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "[!] WinDivertOpen failed (error %lu). Run as Administrator.\n",
             GetLastError());
         return;
     }
 
-    g_wd.SetParam(wd_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
-    g_wd.SetParam(wd_handle, WINDIVERT_PARAM_QUEUE_TIME, 8);
+    WinDivertSetParam(wd_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+    WinDivertSetParam(wd_handle, WINDIVERT_PARAM_QUEUE_TIME, 8);
 
     printf("[*] WinDivert filter active: %s\n", filter);
 
@@ -213,8 +213,8 @@ void interceptor_start(GlobalState& g) {
 
 void interceptor_stop() {
     if (wd_handle != INVALID_HANDLE_VALUE) {
-        g_wd.Shutdown(wd_handle, WINDIVERT_SHUTDOWN_BOTH);
-        g_wd.Close(wd_handle);
+        WinDivertShutdown(wd_handle, WINDIVERT_SHUTDOWN_BOTH);
+        WinDivertClose(wd_handle);
         wd_handle = INVALID_HANDLE_VALUE;
     }
 }
